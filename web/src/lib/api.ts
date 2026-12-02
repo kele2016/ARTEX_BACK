@@ -32,6 +32,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
+  EgressPreview,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
@@ -817,6 +818,9 @@ export const api = {
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  // 网络出站锁定：纯计算预览规则与下发命令（GET，不发包、不下发）。
+  egressPreview: (taskId?: number) =>
+    get<EgressPreview>(`/egress/preview${taskId ? `?task_id=${taskId}` : ""}`),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;

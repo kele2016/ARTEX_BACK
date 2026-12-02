@@ -16,8 +16,10 @@ import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSend
 import type { Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
+import { EgressCard } from "./_components/egress-card";
 
 export default function SystemSettingsPage() {
+  const [rawSettings, setRawSettings] = React.useState<Settings | null>(null);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
@@ -47,6 +49,7 @@ export default function SystemSettingsPage() {
   const sendMode = useChatSendMode();
 
   const apply = React.useCallback((s: Settings) => {
+    setRawSettings(s);
     setTrafficCapture(!!s.traffic_capture);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setWebSearch(!!s.web_search_enabled);
@@ -267,6 +270,10 @@ export default function SystemSettingsPage() {
           column-gap 只管列间距，行间距要由子元素自己给。 */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <UpdateCard />
+
+        <div className="mb-4 break-inside-avoid md:mb-6">
+          <EgressCard settings={rawSettings} onSaved={apply} />
+        </div>
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

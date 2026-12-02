@@ -949,6 +949,31 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  // ---- 网络出站锁定（默认全关；配置存 settings，实际下发走宿主机脚本）----
+  egress_enforcement?: boolean; // 总开关，默认 false
+  egress_task_scoped?: boolean; // 按任务范围自动放行，默认 true
+  egress_allow_infra?: boolean; // 放行基础设施（PG/DNS/LLM），默认 true
+  egress_extra_allow?: string; // 手动追加白名单（逗号分隔 IP/CIDR）
+  egress_container_ip?: string; // 目标容器 IP
+  egress_infra_targets?: string; // 基础设施目标 IP/CIDR（逗号分隔）
+}
+
+// 出站锁定预览结果（/api/egress/preview，纯计算不发包）
+export interface EgressPreview {
+  enabled: boolean;
+  task_scoped: boolean;
+  allow_infra: boolean;
+  container_ip: string;
+  extra_allow: string;
+  infra_targets: string;
+  authorized_ips: string[];
+  extra_ips: string[];
+  allowed_ips: string[];
+  infra: string[];
+  rules: string[];
+  command: string;
+  warning: string;
+  note: string;
 }
 
 // ---- 漏洞 IM 推送 ----

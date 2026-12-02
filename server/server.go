@@ -802,6 +802,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	// 网络出站锁定（阶段 C）：纯计算预览规则与下发命令，不发包、不下发。
+	mux.HandleFunc("GET /api/egress/preview", s.egressPreview)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -3333,6 +3335,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// 网络出站锁定（阶段 C）：默认全关，配置存 settings，实际下发走宿主机脚本。
+		"egress_enforcement":   s.m.pg.GetBool(settingEgressEnabled, false),
+		"egress_task_scoped":   s.m.pg.GetBool(settingEgressTaskScoped, true),
+		"egress_allow_infra":   s.m.pg.GetBool(settingEgressAllowInfra, true),
+		"egress_extra_allow":   settingText(s.m.pg, settingEgressExtraAllow),
+		"egress_container_ip":  settingText(s.m.pg, settingEgressContainerIP),
+		"egress_infra_targets": settingText(s.m.pg, settingEgressInfraTarget),
 	}
 }
 
@@ -3405,6 +3414,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// 网络出站锁定（阶段 C）：配置存 settings；下发仍走宿主机脚本。
+		EgressEnabled     *bool   `json:"egress_enforcement"`
+		EgressTaskScoped  *bool   `json:"egress_task_scoped"`
+		EgressAllowInfra  *bool   `json:"egress_allow_infra"`
+		EgressExtraAllow  *string `json:"egress_extra_allow"`
+		EgressContainerIP *string `json:"egress_container_ip"`
+		EgressInfraTarget *string `json:"egress_infra_targets"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3456,6 +3472,43 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// 网络出站锁定（阶段 C）：纯配置，即时生效于预览端点；不直接下发 iptables。
+	if req.EgressEnabled != nil {
+		if err := s.m.pg.SetBool(settingEgressEnabled, *req.EgressEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressTaskScoped != nil {
+		if err := s.m.pg.SetBool(settingEgressTaskScoped, *req.EgressTaskScoped); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressAllowInfra != nil {
+		if err := s.m.pg.SetBool(settingEgressAllowInfra, *req.EgressAllowInfra); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressExtraAllow != nil {
+		if err := s.m.pg.SetSetting(settingEgressExtraAllow, strings.TrimSpace(*req.EgressExtraAllow)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressContainerIP != nil {
+		if err := s.m.pg.SetSetting(settingEgressContainerIP, strings.TrimSpace(*req.EgressContainerIP)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressInfraTarget != nil {
+		if err := s.m.pg.SetSetting(settingEgressInfraTarget, strings.TrimSpace(*req.EgressInfraTarget)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
