@@ -7,6 +7,7 @@ import Link from "next/link";
 import { ArrowUpCircleIcon } from "lucide-react";
 
 import { api } from "@/lib/api";
+import { UPDATE_CHECK_ENABLED } from "@/lib/features";
 
 /**
  * 顶栏的"有新版本"提示：整页加载时查一次，有更新就在版本号旁边亮出来，
@@ -22,6 +23,7 @@ export function UpdateBadge() {
   const [latest, setLatest] = React.useState("");
 
   React.useEffect(() => {
+    if (!UPDATE_CHECK_ENABLED) return;
     let alive = true;
     api
       .checkUpdate()
@@ -37,7 +39,7 @@ export function UpdateBadge() {
     };
   }, []);
 
-  if (!latest) return null;
+  if (!UPDATE_CHECK_ENABLED || !latest) return null;
 
   return (
     <Link

@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { api, sseUrl } from "@/lib/api";
+import { UPDATE_CHECK_ENABLED } from "@/lib/features";
 import type { UpdateCheck, UpdateProgress } from "@/lib/types";
 
 /** 等待新版本上线的最长时间。一次升级要经过三次进程启动（暂存 → 换装 → 新版），
@@ -39,7 +40,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function UpdateCard() {
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
-  const [checking, setChecking] = React.useState(true);
+  const [checking, setChecking] = React.useState(UPDATE_CHECK_ENABLED);
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
   // 与 progress 分开：暂存完成后进程就没了，SSE 会断，此时要切到轮询 /api/health。
   const [restarting, setRestarting] = React.useState(false);
@@ -48,6 +49,7 @@ export function UpdateCard() {
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
   const check = React.useCallback((quiet = false) => {
+    if (!UPDATE_CHECK_ENABLED) return;
     setChecking(true);
     api
       .checkUpdate(!quiet)
@@ -68,6 +70,19 @@ export function UpdateCard() {
   React.useEffect(() => {
     check(true);
   }, [check]);
+
+  // 关闭检查更新时，仍从本地 /api/health 读取当前版本（不访问 GitHub）。
+  React.useEffect(() => {
+    if (UPDATE_CHECK_ENABLED) return;
+    api
+      .health()
+      .then((h) => {
+        setInfo({ current: h.version, mode: "docker", os: "-", arch: "-", repo: "", has_backup: false });
+      })
+      .catch(() => {
+        // 本地健康检查失败时保持占位即可。
+      });
+  }, []);
 
   // 轮询 /api/health 直到版本号变化。
   //
@@ -191,7 +206,11 @@ export function UpdateCard() {
           <DownloadIcon className="size-4" />
           版本与更新
         </CardTitle>
-        <CardDescription>从 GitHub 检查并安装新版本。更新会重启程序，正在运行的任务会被中断。</CardDescription>
+        <CardDescription>
+          {UPDATE_CHECK_ENABLED
+            ? "从 GitHub 检查并安装新版本。更新会重启程序，正在运行的任务会被中断。"
+            : "当前运行的版本。在线检查更新已关闭。"}
+        </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -283,31 +302,39 @@ export function UpdateCard() {
           </div>
         )}
 
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking || busy || restarting}>
-            <RefreshCwIcon className={checking ? "size-4 animate-spin" : "size-4"} />
-            检查更新
-          </Button>
-          <Button
-            size="sm"
-            onClick={doUpdate}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
-          >
-            <DownloadIcon className="size-4" />
-            {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
-          </Button>
-          {info?.has_backup && (
-            <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
-              <RotateCcwIcon className="size-4" />
-              回滚到上一版本
+        {UPDATE_CHECK_ENABLED ? (
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking || busy || restarting}>
+              <RefreshCwIcon className={checking ? "size-4 animate-spin" : "size-4"} />
+              检查更新
             </Button>
-          )}
-        </div>
+            <Button
+              size="sm"
+              onClick={doUpdate}
+              disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            >
+              <DownloadIcon className="size-4" />
+              {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
+            </Button>
+            {info?.has_backup && (
+              <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
+                <RotateCcwIcon className="size-4" />
+                回滚到上一版本
+              </Button>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            在线更新已关闭（本地构建版本）。当前版本仅从本地读取，不连接 GitHub。
+          </p>
+        )}
 
-        <p className="text-xs text-muted-foreground">
-          一键更新依赖守护脚本重启程序。请通过 <span className="font-mono">start.sh</span>（Windows 为
-          <span className="font-mono"> start.bat</span>）启动 ARTEX；直接运行 artex 本体时，程序退出后不会被自动拉起。
-        </p>
+        {UPDATE_CHECK_ENABLED && (
+          <p className="text-xs text-muted-foreground">
+            一键更新依赖守护脚本重启程序。请通过 <span className="font-mono">start.sh</span>（Windows 为
+            <span className="font-mono"> start.bat</span>）启动 ARTEX；直接运行 artex 本体时，程序退出后不会被自动拉起。
+          </p>
+        )}
       </CardContent>
     </Card>
   );
