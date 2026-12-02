@@ -1137,6 +1137,74 @@ export const api = {
       errors: string[] | null;
     }>("/sync/scopesentry/sync", body),
 
+  // ---- 外部资产探测 (FOFA / QUAKE，默认关闭 + 范围闸门) ----
+  externalStatus: () =>
+    get<{
+      enabled: boolean;
+      provider: string;
+      fofa_email: string;
+      fofa_set: boolean;
+      quake_set: boolean;
+    }>("/sync/external/status"),
+  externalConfig: (body: {
+    enabled?: boolean;
+    provider?: string;
+    email?: string;
+    key?: string;
+    token?: string;
+  }) =>
+    post<{
+      enabled: boolean;
+      provider: string;
+      fofa_email: string;
+      fofa_set: boolean;
+      quake_set: boolean;
+    }>("/sync/external/config", body),
+  externalCacheList: () =>
+    get<{
+      entries: Array<{
+        id: number;
+        provider: string;
+        query: string;
+        total: number;
+        hit_count: number;
+        created_at: string;
+        refreshed_at: string;
+      }>;
+    }>("/sync/external/cache"),
+  externalCacheDelete: (id: number) => del<{ ok: boolean }>(`/sync/external/cache/${id}`),
+  externalQuery: (body: { query: string; size?: number; page?: number; task_id?: number; refresh?: boolean }) =>
+    post<{
+      provider: string;
+      total: number;
+      scope_checked: boolean;
+      from_cache: boolean;
+      note: string;
+      rows: Array<{
+        host: string;
+        ip: string;
+        port: string;
+        protocol: string;
+        domain: string;
+        title: string;
+        in_scope: boolean;
+        reason?: string;
+      }>;
+    }>("/sync/external/query", body),
+  externalImport: (body: {
+    task_id: number;
+    confirm_in_scope: boolean;
+    add_to_task_scope?: boolean;
+    assets: Array<{ host: string; ip: string; port: string; protocol: string; domain: string; title: string }>;
+  }) =>
+    post<{
+      imported: number;
+      rejected: number;
+      scoped: number;
+      details: Array<{ asset: string; in_scope: boolean; added_to_task_scope?: boolean; reason?: string }>;
+      note: string;
+    }>("/sync/external/import", body),
+
   // ---- skills (文件系统) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),
   createSkill: (s: {

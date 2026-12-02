@@ -874,6 +874,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
 	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
+	// 外部资产探测 — FOFA / QUAKE（默认关闭 + 范围闸门）
+	mux.HandleFunc("GET /api/sync/external/status", s.syncExternalStatus)
+	mux.HandleFunc("POST /api/sync/external/config", s.syncExternalConfig)
+	mux.HandleFunc("POST /api/sync/external/query", s.syncExternalQuery)
+	mux.HandleFunc("GET /api/sync/external/cache", s.syncExternalCacheList)
+	mux.HandleFunc("DELETE /api/sync/external/cache/{id}", s.syncExternalCacheDelete)
+	mux.HandleFunc("POST /api/sync/external/import", s.syncExternalImport)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

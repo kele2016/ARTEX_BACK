@@ -280,7 +280,13 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	// 整体墙钟(ARTEX_LLM_CALL_TIMEOUT)：单次逻辑调用的最上层保险，覆盖流式全程，
+	// 防 TCP 半开挂死冻住 worker/planner。0 = 不限，原样返回。
+	return wrapCallTimeout(prov, c), nil
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,

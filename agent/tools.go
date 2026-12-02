@@ -1307,13 +1307,58 @@ type factItem struct {
 	Summary    string            `json:"summary"`
 	Detail     string            `json:"detail"`
 	Evidence   string            `json:"evidence"`   // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
-	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
+	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）| confirmed（经复核坐实）
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
 }
 
+// fact 可信度三档：自研工具的阴性结论（"445 被封死"）曾被当成铁案事实，规划者
+// 在错误事实上空转数轮。inferred / confirmed 必须与直接观察区分开。
+const (
+	FactConfidenceObserved  = "observed"  // 输出里直接看到的证据（默认档）
+	FactConfidenceInferred  = "inferred"  // 推断/间接证据/自研工具阴性结论
+	FactConfidenceConfirmed = "confirmed" // 经复核/成熟工具验证坐实
+)
+
+// normalizeFactConfidence 把模型自报的 confidence 规范到三档：空/未识别 → observed。
+func normalizeFactConfidence(c string) string {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case FactConfidenceInferred:
+		return FactConfidenceInferred
+	case FactConfidenceConfirmed:
+		return FactConfidenceConfirmed
+	default:
+		return FactConfidenceObserved
+	}
+}
+
+// negativeConclusionPatterns 阴性结论的保守关键词（中英文）。宁误伤（多标 inferred）
+// 勿漏判：命中即强制 observed→inferred，需复核后才能经 confirm_fact 升 confirmed。
+var negativeConclusionPatterns = []string{
+	"不可用", "被封", "无响应", "不存在", "不支持",
+	"not supported", "blocked", "unreachable", "no response", "filtered",
+}
+
+// isNegativeConclusion 判断文本（summary+detail）是否为「X 不可用/被封/不存在」类阴性结论。
+func isNegativeConclusion(text string) bool {
+	s := strings.ToLower(text)
+	for _, p := range negativeConclusionPatterns {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// factConfidenceNote 是某条 fact 落库 confidence 的附随提示（供工具返回/核对）。
+// 键固定为 confidence_note，避免与模型自报字段混淆。
+const factConfidenceNoteKey = "confidence_note"
+
+const factDowngradeNote = "阴性结论已标 inferred（不可直接当铁案事实）；用成熟工具/直接证据复核后可调 confirm_fact 升级为 confirmed。"
+
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
-// 批量时的默认意图（本条未给 intent_id 时用）。
+// 批量时的默认意图（本条未给 intent_id 时用）。阴性结论自动降级 inferred；模型自报
+// confirmed 不接受（confirmed 只能由 confirm_fact 复核盖章），统一压回 observed。
 func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
@@ -1325,9 +1370,17 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if e := strings.TrimSpace(it.Evidence); e != "" {
 		payload["evidence"] = e
 	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
+	// confidence 永远落库（默认 observed）：阴性结论强制降级 inferred；
+	// 自报 confirmed 一律不接受，只能由 confirm_fact 经证据复核后盖章。
+	conf := normalizeFactConfidence(it.Confidence)
+	if conf == FactConfidenceConfirmed {
+		conf = FactConfidenceObserved
 	}
+	if conf == FactConfidenceObserved && isNegativeConclusion(it.Summary+"\n"+it.Detail) {
+		conf = FactConfidenceInferred
+		payload[factConfidenceNoteKey] = factDowngradeNote
+	}
+	payload["confidence"] = conf
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent
@@ -1356,15 +1409,15 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
-		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
-		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
+		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。confirmed 不接受自报，只能由 confirm_fact 复核盖章。\n"+
+		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence。系统规则：含\"不可用/被封/无响应/不存在/不支持/blocked/unreachable\"等阴性特征的，observed 会被【自动降为 inferred】并在返回提示；用成熟工具/直接证据复核坐实后调 confirm_fact 升级 confirmed。",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
 			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
 			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
 			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
-			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
+			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注；confirmed 不接受自报，只能由 confirm_fact 复核盖章。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1391,17 +1444,93 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				ids[i] = id
 			}
 
-			if !batch { // 单条：保持原返回
+			// 汇总被降级条数，回执里提醒模型：阴性结论只是 inferred，需复核升级。
+			downgraded := 0
+			for _, id := range ids {
+				if id <= 0 || t.ts == nil {
+					continue
+				}
+				if node, e := t.ts.GetNode(id); e == nil && node != nil {
+					var p map[string]any
+					_ = json.Unmarshal(node.Payload, &p)
+					if _, ok := p[factConfidenceNoteKey]; ok {
+						downgraded++
+					}
+				}
+			}
+			if !batch { // 单条：保持原返回，附降级提示
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
+				}
+				if downgraded > 0 {
+					return actool.Text(fmt.Sprintf("fact recorded: %d\n%s", ids[0], factDowngradeNote)), nil
 				}
 				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
 			}
 			out := map[string]any{"ids": ids}
+			if downgraded > 0 {
+				out["confidence_note"] = factDowngradeNote
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
 			return jsonResult(out)
+		})
+}
+
+// confirmFact 把一条 inferred 事实升级为 confirmed。与原版不同之处（安全加固）：
+// 必须提交【复核证据】——成熟工具/直接证据的命令+输出行，且与 fact 已有 evidence
+// 不同（复用旧证据不算复核）；仅 inferred 档可升级，observed/confirmed 拒绝盖章。
+// 审计字段 confirm_evidence/confirmed_by/confirmed_at 落进 payload，全程可追溯。
+func (t *ToolSet) confirmFact() actool.CoreTool {
+	return writeTool("confirm_fact",
+		"把一条 inferred 事实（尤其被系统自动降级的阴性结论）升级为 confirmed。"+
+			"【只有当你已用成熟工具/直接证据复核过该结论】才能调用：例如 nmap/nc 等成熟工具复测坐实。"+
+			"必须提交 evidence（复核证据：命令 + 能证明结论的那一两行输出），且与 record_fact 时的原始证据不同——复用旧证据不会被接受。"+
+			"输入 fact_id（graph_overview/list_facts 里本任务的事实节点 id）。",
+		obj(map[string]any{
+			"fact_id":  idp("要升级为 confirmed 的事实节点 id（必须属于本任务）"),
+			"evidence": str("复核证据：成熟工具/直接证据的命令 + 关键输出行。必须与原始 evidence 不同，且非空。"),
+		}, "fact_id", "evidence"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				return actool.Errorf("confirm_fact 未启用: ExplorationStore 未初始化"), nil
+			}
+			var a struct {
+				FactID  json.RawMessage `json:"fact_id"`
+				Evidence string         `json:"evidence"`
+			}
+			_ = json.Unmarshal(in, &a)
+			id := pid(a.FactID)
+			if id <= 0 {
+				return actool.Errorf("fact_id 必填"), nil
+			}
+			ev := strings.TrimSpace(a.Evidence)
+			if ev == "" {
+				return actool.Errorf("evidence 必填：confirm_fact 必须提交复核证据（命令+关键输出行），不接受无证据盖章"), nil
+			}
+			node, err := t.ts.GetNode(id)
+			if err != nil || node == nil || node.Kind != db.KindFact {
+				return actool.Errorf("fact_id 必须是本任务的事实节点（关联任务节点只读）"), nil
+			}
+			var p map[string]any
+			_ = json.Unmarshal(node.Payload, &p)
+			conf, _ := p["confidence"].(string)
+			if conf != FactConfidenceInferred {
+				return actool.Errorf(fmt.Sprintf("只有 inferred 档事实可复核升级（当前 %q）；observed 为直接观察无需确认，confirmed 已完成", conf)), nil
+			}
+			// 证据校验：复核证据必须与原证据不同（字符串相同 = 复用旧证据，不算复核）。
+			orig, _ := p["evidence"].(string)
+			if strings.TrimSpace(orig) != "" && strings.TrimSpace(orig) == ev {
+				return actool.Errorf("evidence 与 record_fact 的原始证据相同，不算复核；请用成熟工具重新验证并提交新的输出"), nil
+			}
+			if err := t.ts.ConfirmFact(id, t.worker, ev); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if t.notify != nil {
+				t.notify() // 唤醒 planner：一条 inferred 事实被坐实，可能影响规划方向
+			}
+			return actool.Text(fmt.Sprintf("fact %d 已升级为 confirmed（复核证据已记录）", id)), nil
 		})
 }
 

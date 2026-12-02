@@ -539,6 +539,12 @@ type steerHooks struct {
 	limit int
 	// label 形如 "worker-1 · #42"，只用于日志。
 	label string
+	// det 是同响应停滞检测器:PostToolUse 喂入每步 tool_result,判定「信息梯度为零」
+	// 后经 PreToolUse drain 注入转向指令。指针,建在 model_error 重跑循环外,
+	// 冷却/触发上限按「这条意图」计,跨重跑共享。nil = 关闭。
+	det *agent.StuckDetector
+	// onStuck 在检测器触发时回调(写 system activity + hint 挂探索图,让 planner 感知)。nil = 只注入不留痕。
+	onStuck func(ev *agent.StuckEvent)
 }
 
 // 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
@@ -580,6 +586,13 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 		return true, "【规划者实时纠偏】" + msg +
 			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
 	}
+	// 停滞检测干预排在规划者纠偏之后:都是「先别动手、听完再说」,规划者指令优先。
+	// 消息自带签名/次数/未执行说明,无需再加前缀。
+	if h.det != nil {
+		if msg, ok := h.det.Drain(); ok {
+			return true, msg, nil
+		}
+	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
 	}
@@ -587,6 +600,16 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	// 每步 tool_result 先喂停滞检测器(纯函数,~0 成本);触发时注入消息已由检测器
+	// 排入 pending(下次 PreToolUse drain),这里只负责留痕回调。
+	if h.det != nil {
+		if ev := h.det.Observe(name, string(result), isErr); ev != nil {
+			log.Printf("[work %s] 停滞检测触发(%s,连续 %d 次,签名 %s,第 %d 次)", h.label, ev.Kind, ev.Count, ev.Signature, ev.N)
+			if h.onStuck != nil {
+				h.onStuck(ev)
+			}
+		}
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -1012,6 +1035,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
+	}
+	// 停滞检测器建在 model_error 重跑循环之外:冷却/触发上限按「这条意图」计,
+	// 跨重跑共享。触发时留两道痕供 planner 感知:system activity(进 worker trace)
+	// + hint 节点挂探索图(planner 每轮 graph overview 必读 hints)。
+	hooks.det = agent.NewStuckDetector(agent.DefaultStuckConfig())
+	hooks.onStuck = func(ev *agent.StuckEvent) {
+		taskEmit(db.Activity{Kind: "system", Tool: ev.Tool,
+			Summary: fmt.Sprintf("停滞检测:连续 %d 次同质响应(%s,签名 %s)", ev.Count, ev.Kind, ev.Signature),
+			Detail:  agent.StuckIntervention(*ev)})
+		if t.Store != nil {
+			_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": fmt.Sprintf(
+				"【停滞检测】意图 #%d 的 worker 连续 %d 次同质/相似失败响应(签名 %s,工具 %s),信息梯度为零,平台已注入转向指令(第 %d 次)。规划时请避开同轴方向(换参数/信道/漏洞类/入口),或确认该方向已榨干再收尾。",
+				iid, ev.Count, ev.Signature, ev.Tool, ev.N)}, 0, "active", "system", nil)
+		}
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

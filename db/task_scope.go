@@ -129,14 +129,90 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 		}
 		// IP-literal host or no host → fall back to ip scope if we have one.
 		if c := ipToHostCIDR(ip); c != "" {
+			if auth, err := s.authorizedIPRanges(taskID); err == nil && len(auth) > 0 {
+				if _, netw, e := net.ParseCIDR(c); e == nil && !ipWithinAuthorized(netw, auth) {
+					return nil
+				}
+			}
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
 		}
 	case "ip":
 		if c := ipToHostCIDR(ip); c != "" {
+			// 硬闸门：worker 发现的新 IP 不得自动越过任务描述里的授权清单。
+			if auth, err := s.authorizedIPRanges(taskID); err == nil && len(auth) > 0 {
+				if _, netw, e := net.ParseCIDR(c); e == nil && !ipWithinAuthorized(netw, auth) {
+					return nil // 静默跳过：不写入 task_scope，避免"看起来已授权"
+				}
+			}
 			return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
 		}
 	}
 	return nil
+}
+
+// authorizedIPRanges 从 tasks.description 提取用户明确写出的授权 IP/CIDR。
+// 只认合法 IPv4/IPv6 字面量与 CIDR；返回 nil 表示任务描述里没有明确 IP 授权，
+// 此时不做范围闸门（例如按公司名/域名授权的任务）。
+//
+// 这是防「Agent 自行发现新资产 → add_task_scope 扩范围 → 扫未授权 IP」的硬闸门：
+// 任务描述里写了 IP 清单时，agent/auto 写入的 ip/cidr 必须落在该清单内。
+func (s *AssetStore) authorizedIPRanges(taskID int64) ([]*net.IPNet, error) {
+	var desc string
+	if err := s.db.QueryRow(`SELECT description FROM tasks WHERE id=$1`, taskID).Scan(&desc); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseAuthorizedIPRanges(desc), nil
+}
+
+// parseAuthorizedIPRanges 是 authorizedIPRanges 的纯函数部分，便于无 PG 单测。
+func parseAuthorizedIPRanges(desc string) []*net.IPNet {
+	// 逐段切分：IP 与 CIDR 多以空白/逗号/加号/分号分隔，任务描述常用 "+"/换行拼接。
+	fields := strings.FieldsFunc(desc, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == '+' || r == ';' || r == '、'
+	})
+	var out []*net.IPNet
+	seen := map[string]bool{}
+	for _, f := range fields {
+		f = strings.Trim(f, "()[]{}:;,\"'")
+		if f == "" {
+			continue
+		}
+		// 任务描述里常写 IP:端口（如 10.103.224.19:8080），先剥端口再判定，
+		// 否则合法授权 IP 会被漏掉，导致 agent 正常加 scope 时被误拒。
+		host := stripHostPort(f)
+		var n *net.IPNet
+		if strings.Contains(host, "/") {
+			if _, netw, err := net.ParseCIDR(host); err == nil {
+				n = netw
+			}
+		} else if ip := net.ParseIP(host); ip != nil {
+			bits := 128
+			if ip.To4() != nil {
+				bits = 32
+			}
+			n = &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
+		}
+		if n != nil && !seen[n.String()] {
+			seen[n.String()] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// ipWithinAuthorized 判断 CIDR n 是否完全落在授权清单的任一条内（防扩大网段）。
+func ipWithinAuthorized(n *net.IPNet, authorized []*net.IPNet) bool {
+	for _, a := range authorized {
+		aOnes, aBits := a.Mask.Size()
+		nOnes, nBits := n.Mask.Size()
+		if aBits == nBits && a.Contains(n.IP) && aOnes <= nOnes {
+			return true
+		}
+	}
+	return false
 }
 
 // AddAgentScope parses a (kind,value) pair and records it as task scope.
@@ -201,8 +277,20 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if v == "" {
 			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
 		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
+		_, netw, err := net.ParseCIDR(v)
+		if err != nil {
 			return ts, fmt.Errorf("无效 ip/cidr: %s", value)
+		}
+		// 硬闸门：任务描述里写了明确 IP 清单时，agent 不得自行扩到清单之外。
+		// source=manual（UI 人工授权）不受限。
+		if source == "agent" {
+			auth, err := s.authorizedIPRanges(taskID)
+			if err != nil {
+				return ts, fmt.Errorf("读取任务授权范围失败: %w", err)
+			}
+			if len(auth) > 0 && !ipWithinAuthorized(netw, auth) {
+				return ts, fmt.Errorf("越界拒绝：%s 不在任务描述明确的授权 IP 范围内（禁止 Agent 自行扩大扫描范围）", value)
+			}
 		}
 		ts.Net = v
 	case "icp", "keyword":

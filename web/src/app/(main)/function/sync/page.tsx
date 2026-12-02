@@ -16,6 +16,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { SSProject, SSTask } from "@/lib/types";
 
+import { ExternalDiscoveryPanel } from "./_components/external-discovery-panel";
+
 type SSStatus = {
   exists: boolean;
   configured: boolean;
@@ -43,9 +45,13 @@ export default function AssetSyncPage() {
       <Tabs defaultValue="scopesentry">
         <TabsList>
           <TabsTrigger value="scopesentry">ScopeSentry</TabsTrigger>
+          <TabsTrigger value="external">外部探测 (FOFA/QUAKE)</TabsTrigger>
         </TabsList>
         <TabsContent value="scopesentry" className="mt-4">
           <ScopeSentryPanel />
+        </TabsContent>
+        <TabsContent value="external" className="mt-4">
+          <ExternalDiscoveryPanel />
         </TabsContent>
       </Tabs>
     </div>

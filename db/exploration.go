@@ -270,6 +270,30 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return err
 }
 
+// ConfirmFact 把本 exploration 的一条 fact 节点 confidence 升级为 confirmed，写入
+// 复核证据与审计字段（confirm_evidence/confirmed_by/confirmed_at）。scoped 到
+// kind='fact'，不会误改 intent/goal；无此事实报错。content_version 同步 bump，
+// 让已折叠 digest 的缓存体失效。evidence 为空时由调用方（工具层）校验拒绝。
+func (s *ExplorationStore) ConfirmFact(id int64, origin, evidence string) error {
+	if origin == "" {
+		origin = "system"
+	}
+	audit, _ := json.Marshal(map[string]any{
+		"confidence":       "confirmed",
+		"confirm_evidence": evidence,
+		"confirmed_by":     origin,
+		"confirmed_at":     time.Now().UTC().Format(time.RFC3339),
+	})
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload = payload || $1::jsonb, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3 AND kind='fact'`, string(audit), id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("事实不存在")
+	}
+	return nil
+}
+
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
