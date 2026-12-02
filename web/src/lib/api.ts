@@ -259,6 +259,8 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    externalDiscoveryEnabled?: boolean;
+    externalSources?: string;
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -273,6 +275,8 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      external_discovery_enabled: input.externalDiscoveryEnabled ?? false, // 默认关闭
+      external_sources: input.externalSources ?? "", // fofa / quake / fofa,quake
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
@@ -1141,24 +1145,23 @@ export const api = {
   externalStatus: () =>
     get<{
       enabled: boolean;
-      provider: string;
-      fofa_email: string;
-      fofa_set: boolean;
-      quake_set: boolean;
+      fofa: { enabled: boolean; email: string; set: boolean };
+      quake: { enabled: boolean; set: boolean };
+      enabled_sources: string[];
     }>("/sync/external/status"),
   externalConfig: (body: {
     enabled?: boolean;
-    provider?: string;
+    fofa_enabled?: boolean;
+    quake_enabled?: boolean;
     email?: string;
     key?: string;
     token?: string;
   }) =>
     post<{
       enabled: boolean;
-      provider: string;
-      fofa_email: string;
-      fofa_set: boolean;
-      quake_set: boolean;
+      fofa: { enabled: boolean; email: string; set: boolean };
+      quake: { enabled: boolean; set: boolean };
+      enabled_sources: string[];
     }>("/sync/external/config", body),
   externalCacheList: () =>
     get<{
@@ -1173,14 +1176,23 @@ export const api = {
       }>;
     }>("/sync/external/cache"),
   externalCacheDelete: (id: number) => del<{ ok: boolean }>(`/sync/external/cache/${id}`),
-  externalQuery: (body: { query: string; size?: number; page?: number; task_id?: number; refresh?: boolean }) =>
+  externalQuery: (body: {
+    query: string;
+    size?: number;
+    page?: number;
+    task_id?: number;
+    sources?: string[];
+    refresh?: boolean;
+  }) =>
     post<{
-      provider: string;
+      sources: string[];
       total: number;
       scope_checked: boolean;
       from_cache: boolean;
+      warnings?: string[];
       note: string;
       rows: Array<{
+        source?: string;
         host: string;
         ip: string;
         port: string;

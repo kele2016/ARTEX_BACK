@@ -58,6 +58,9 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	// 任务级外部资产探测（创建时定，默认关闭）：启用来源为逗号分隔的 fofa/quake。
+	ExternalDiscoveryEnabled bool   `json:"external_discovery_enabled"`
+	ExternalSources          string `json:"external_sources,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -245,7 +248,20 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// extSearch is the host-side external-discovery query capability injected by
+	// the Server (after construction, since the closure captures *Server). The
+	// Engine reads it via ExternalSearchFn and attaches it only to opted-in tasks'
+	// ctx. nil = feature unavailable / not enabled.
+	extSearch agent.ExternalSearchFn
 }
+
+// SetExternalSearch wires the external-discovery callback (called once at Server
+// construction). The closure captures the Server so it can reuse FOFA/QUAKE
+// query + scope-gate logic. Nil clears it.
+func (m *Manager) SetExternalSearch(fn agent.ExternalSearchFn) { m.extSearch = fn }
+
+// ExternalSearchFn returns the injected external-discovery callback (may be nil).
+func (m *Manager) ExternalSearchFn() agent.ExternalSearchFn { return m.extSearch }
 
 // Settings keys the UI toggles at runtime.
 const (
@@ -847,6 +863,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
+		ExternalDiscoveryEnabled: pt.ExternalDiscoveryEnabled,
+		ExternalSources:          pt.ExternalSources,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: g, notify: make(chan struct{}, 1),
 	}

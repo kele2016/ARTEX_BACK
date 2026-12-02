@@ -2179,5 +2179,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// external_search：仅当任务启用外部探测且服务端注入回调时可用（否则安全降级）。
+		t.externalSearch(),
 	}
 }

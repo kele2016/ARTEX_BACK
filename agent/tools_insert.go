@@ -649,6 +649,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
 		t.insertAssets(), t.listAssets(),
+		// external_search：仅当任务启用外部探测且服务端注入回调时可用（否则安全降级）。
+		// 查询只返回带 in_scope 标注的情报候选，不入库、不扩范围。
+		t.externalSearch(),
 		// 跨 work 回看：worker 也可复用其他 work 的观察，避免重复劳动。
 		// search_all_worker_traces：不必先知道 intent_id，按关键字全局捞命中步骤；
 		// get_worker_trace：锁定某条 work 后列步骤/就地搜/取完整内容。
@@ -678,6 +681,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// external_search：仅当任务启用外部探测且服务端注入回调时可用（否则安全降级）。
+		t.externalSearch(),
 	}
 }
 

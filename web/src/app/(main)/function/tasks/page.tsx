@@ -3087,6 +3087,8 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
+  const [externalDiscoveryEnabled, setExternalDiscoveryEnabled] = React.useState(false); // 任务级外部资产探测;默认关闭
+  const [externalSources, setExternalSources] = React.useState<string[]>([]); // 启用的外部来源：fofa / quake / 两者
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
@@ -3154,6 +3156,8 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        externalDiscoveryEnabled,
+        externalSources: externalSources.join(","),
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3171,6 +3175,8 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setExternalDiscoveryEnabled(false);
+      setExternalSources([]);
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3396,6 +3402,50 @@ function CreateTaskSheet({
                     默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
                     态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
                   </p>
+                </div>
+                <div className="grid gap-2">
+                  <label htmlFor="external-discovery-enabled" className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      id="external-discovery-enabled"
+                      checked={externalDiscoveryEnabled}
+                      onCheckedChange={(v) => {
+                        const on = !!v;
+                        setExternalDiscoveryEnabled(on);
+                        if (!on) setExternalSources([]);
+                        else if (externalSources.length === 0) setExternalSources(["fofa"]);
+                      }}
+                    />
+                    启用外部资产探测（FOFA / QUAKE）
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    默认关闭。开启后，任务执行中的 agent 可调用已配置且启用的外部来源做关联查询（域名/证书/favicon/响应包特征）。
+                    查询结果只作为情报返回，逐条标注是否在授权范围内，<b>不会自动入库或加入扫描范围</b>；
+                    要纳入扫描仍需在「外部资产探测」面板人工确认 + 范围校验。
+                  </p>
+                  {externalDiscoveryEnabled && (
+                    <div className="flex items-center gap-4 pl-6 pt-1">
+                      <span className="text-muted-foreground text-xs">使用来源</span>
+                      {(["fofa", "quake"] as const).map((src) => (
+                        <label key={src} className="flex items-center gap-1 text-sm cursor-pointer">
+                          <Checkbox
+                            checked={externalSources.includes(src)}
+                            onCheckedChange={(c) => {
+                              setExternalSources((prev) => {
+                                const set = new Set(prev);
+                                if (c) set.add(src);
+                                else set.delete(src);
+                                return Array.from(set);
+                              });
+                            }}
+                          />
+                          {src === "fofa" ? "FOFA" : "QUAKE（360）"}
+                        </label>
+                      ))}
+                      {externalSources.length === 0 && (
+                        <span className="text-amber-600 dark:text-amber-400 text-xs">请至少选择一个来源，否则该任务无法查询</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </CollapsibleContent>
             </Collapsible>

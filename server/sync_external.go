@@ -33,8 +33,9 @@ import (
 )
 
 const (
-	settingExternalEnabled = "external_discovery.enabled"
-	settingExternalProvider = "external_discovery.provider"
+	settingExternalEnabled = "external_discovery.enabled"     // 总开关（默认关闭）
+	settingFofaEnabled     = "external_discovery.fofa_enabled" // FOFA 来源开关（默认关闭）
+	settingQuakeEnabled    = "external_discovery.quake_enabled" // QUAKE 来源开关（默认关闭）
 	settingExternalCacheTTL = "external_discovery.cache_ttl_seconds" // 缓存有效期，默认 24h
 	settingFofaEmail        = "fofa.email"
 	settingFofaKey          = "fofa.key"
@@ -55,6 +56,37 @@ func (s *Server) externalEnabled() bool {
 		return false
 	}
 	return s.m.pg.GetBool(settingExternalEnabled, false)
+}
+
+// sourceEnabled 报告某个来源是否单独启用（默认关闭）。总开关开启后，
+// 还需对应来源开关打开才会真正查询它——两个来源可同时启用，也可只开一个。
+func (s *Server) sourceEnabled(source string) bool {
+	if s.m == nil || s.m.pg == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "fofa":
+		return s.m.pg.GetBool(settingFofaEnabled, false)
+	case "quake":
+		return s.m.pg.GetBool(settingQuakeEnabled, false)
+	}
+	return false
+}
+
+// enabledSources 返回当前已启用的来源列表（fofa/quake），顺序固定便于缓存键稳定。
+// 总开关关闭时返回空列表。
+func (s *Server) enabledSources() []string {
+	if !s.externalEnabled() {
+		return nil
+	}
+	var out []string
+	if s.sourceEnabled("fofa") {
+		out = append(out, "fofa")
+	}
+	if s.sourceEnabled("quake") {
+		out = append(out, "quake")
+	}
+	return out
 }
 
 // externalGuard 是所有外部探测端点的第一道守卫：关闭时直接 403 返回 false。
@@ -84,6 +116,7 @@ func (s *Server) externalCacheTTL() time.Duration {
 // ---------- 候选资产（两套平台统一后的中间结构） ----------
 
 type externalAsset struct {
+	Source   string `json:"source,omitempty"` // 来源：fofa / quake（预览展示 + 去重辅助）
 	Host     string `json:"host"`
 	IP       string `json:"ip"`
 	Port     string `json:"port"`
@@ -287,22 +320,24 @@ func (s *Server) taskAuthorizedScope(taskID int64) (db.AuthorizedScope, error) {
 
 // ---------- 端点 ----------
 
-// GET /api/sync/external/status —— 总开关状态 + 当前 provider + 凭据是否已配。
+// GET /api/sync/external/status —— 总开关 + 两个来源各自的启用/凭据状态。
 func (s *Server) syncExternalStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	provider, _, _ := s.m.pg.GetSetting(settingExternalProvider)
-	if provider == "" {
-		provider = "fofa"
-	}
 	email, key := fofaCreds(s)
 	resp := map[string]any{
-		"enabled":    s.externalEnabled(),
-		"provider":   provider,
-		"fofa_email": email,
-		"fofa_set":   key != "",
-		"quake_set":  quakeToken(s) != "",
+		"enabled": s.externalEnabled(),
+		"fofa": map[string]any{
+			"enabled": s.sourceEnabled("fofa"),
+			"email":   email,
+			"set":     key != "",
+		},
+		"quake": map[string]any{
+			"enabled": s.sourceEnabled("quake"),
+			"set":     quakeToken(s) != "",
+		},
+		"enabled_sources": s.enabledSources(),
 	}
 	writeJSON(w, 200, resp)
 }
@@ -314,38 +349,40 @@ func (s *Server) syncExternalConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled  *bool  `json:"enabled"`
-		Provider string `json:"provider"`
-		Email    string `json:"email"`
-		Key      string `json:"key"`
-		Token    string `json:"token"`
+		Enabled      *bool  `json:"enabled"`       // 总开关（兼容旧前端）
+		FofaEnabled  *bool  `json:"fofa_enabled"`  // FOFA 来源开关
+		QuakeEnabled *bool  `json:"quake_enabled"` // QUAKE 来源开关
+		Email        string `json:"email"`
+		Key          string `json:"key"`
+		Token        string `json:"token"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
-	put := func(k, v string) error { return s.m.pg.SetSetting(k, v) }
 	var saveErr error
-	set := func(k, v string) {
-		if saveErr == nil {
-			saveErr = put(k, v)
+	setBool := func(k string, v *bool) {
+		if saveErr == nil && v != nil {
+			saveErr = s.m.pg.SetBool(k, *v)
 		}
 	}
-	if body.Enabled != nil && saveErr == nil {
-		saveErr = s.m.pg.SetBool(settingExternalEnabled, *body.Enabled)
+	setStr := func(k, v string) {
+		if saveErr == nil {
+			saveErr = s.m.pg.SetSetting(k, v)
+		}
 	}
-	if p := strings.ToLower(strings.TrimSpace(body.Provider)); p == "fofa" || p == "quake" {
-		set(settingExternalProvider, p)
-	}
+	setBool(settingExternalEnabled, body.Enabled)
+	setBool(settingFofaEnabled, body.FofaEnabled)
+	setBool(settingQuakeEnabled, body.QuakeEnabled)
 	if e := strings.TrimSpace(body.Email); e != "" {
-		set(settingFofaEmail, e)
+		setStr(settingFofaEmail, e)
 	}
 	// key/token：空或掩码 = 保留原值，不回显明文。
 	if k := strings.TrimSpace(body.Key); k != "" && !notify.IsMasked(k) {
-		set(settingFofaKey, k)
+		setStr(settingFofaKey, k)
 	}
 	if t := strings.TrimSpace(body.Token); t != "" && !notify.IsMasked(t) {
-		set(settingQuakeToken, t)
+		setStr(settingQuakeToken, t)
 	}
 	if saveErr != nil {
 		writeErr(w, 500, saveErr.Error())
@@ -354,7 +391,7 @@ func (s *Server) syncExternalConfig(w http.ResponseWriter, r *http.Request) {
 	s.syncExternalStatus(w, r)
 }
 
-// externalQuery 统一查询入口：按 provider 拉取预览数据。绝不入库。
+// externalQuery 查询单个来源：绝不入库，只返回候选资产。
 func (s *Server) externalQuery(ctx context.Context, provider, query string, size, page int) (assets []externalAsset, total int, err error) {
 	switch provider {
 	case "quake":
@@ -366,8 +403,12 @@ func (s *Server) externalQuery(ctx context.Context, provider, query string, size
 		if e != nil {
 			return nil, 0, e
 		}
-		return quakeRowsToAssets(resp), total, nil
-	case "fofa", "":
+		got := quakeRowsToAssets(resp)
+		for i := range got {
+			got[i].Source = "quake"
+		}
+		return got, total, nil
+	case "fofa":
 		email, key := fofaCreds(s)
 		if key == "" {
 			return nil, 0, fmt.Errorf("未配置 FOFA key")
@@ -376,23 +417,115 @@ func (s *Server) externalQuery(ctx context.Context, provider, query string, size
 		if e != nil {
 			return nil, 0, e
 		}
-		return fofaRowsToAssets(resp.Results), resp.Size, nil
+		got := fofaRowsToAssets(resp.Results)
+		for i := range got {
+			got[i].Source = "fofa"
+		}
+		return got, resp.Size, nil
 	default:
-		return nil, 0, fmt.Errorf("未知 provider: %s", provider)
+		return nil, 0, fmt.Errorf("未知来源: %s", provider)
 	}
 }
 
-// POST /api/sync/external/query —— 预览（不写库）。带 task_id 时逐条标注 in_scope。
+// externalQueryMany 聚合查询多个来源，按 (ip,host) 去重，汇总各来源 total。
+// 单个来源失败不阻断其它来源，错误随 warnings 返回，便于 UI 显示。
+func (s *Server) externalQueryMany(ctx context.Context, sources []string, query string, size, page int) (assets []externalAsset, total int, warnings []string) {
+	seen := map[string]bool{}
+	for _, src := range sources {
+		got, t, e := s.externalQuery(ctx, src, query, size, page)
+		if e != nil {
+			warnings = append(warnings, src+": "+e.Error())
+			continue
+		}
+		total += t
+		for _, a := range got {
+			key := a.IP + "|" + a.Host + "|" + a.Domain
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			assets = append(assets, a)
+		}
+	}
+	if len(assets) == 0 && len(warnings) == len(sources) && len(sources) > 0 {
+		warnings = append(warnings, "所有来源查询均失败")
+	}
+	return assets, total, warnings
+}
+
+// resolveQuerySources 决定本次查询用哪些来源。优先级：
+//  1. 带 task_id → 读任务的 ExternalSources（且任务必须启用外部探测）；
+//  2. 请求显式 sources → 用它（仅保留 fofa/quake）；
+//  3. 否则 → 全局已启用的来源。
+// 最终还会与「全局来源开关」取交集：全局关闭的来源不参与（双重门控）。
+func (s *Server) resolveQuerySources(taskID int64, reqSources []string) ([]string, string, error) {
+	var candidates []string
+	if taskID > 0 {
+		t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+		if !ok || t == nil {
+			return nil, "", fmt.Errorf("任务不存在")
+		}
+		if !t.ExternalDiscoveryEnabled {
+			return nil, "", fmt.Errorf("该任务未启用外部资产探测（创建任务时需勾选）")
+		}
+		candidates = splitSources(t.ExternalSources)
+		if len(candidates) == 0 {
+			return nil, "", fmt.Errorf("该任务启用了外部探测但未选择任何来源（FOFA/QUAKE）")
+		}
+	} else if len(reqSources) > 0 {
+		candidates = splitSources(strings.Join(reqSources, ","))
+	} else {
+		candidates = s.enabledSources()
+	}
+	// 与全局来源开关取交集（双重门控）。
+	var out []string
+	for _, c := range candidates {
+		if s.sourceEnabled(c) {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil, "", fmt.Errorf("没有可用的外部来源：请确认任务已勾选来源、且该来源在全局配置中已启用")
+	}
+	return out, cacheKeyForSources(out), nil
+}
+
+// splitSources 解析逗号分隔的来源串，去重、排序、白名单。
+func splitSources(s string) []string {
+	seen := map[string]bool{}
+	for _, p := range strings.Split(s, ",") {
+		v := strings.ToLower(strings.TrimSpace(p))
+		if v == "fofa" || v == "quake" {
+			seen[v] = true
+		}
+	}
+	var out []string
+	if seen["fofa"] {
+		out = append(out, "fofa")
+	}
+	if seen["quake"] {
+		out = append(out, "quake")
+	}
+	return out
+}
+
+// cacheKeyForSources 生成含来源组合的缓存键（fofa+quake 固定顺序）。
+func cacheKeyForSources(sources []string) string {
+	return strings.Join(sources, "+")
+}
+
+// POST /api/sync/external/query —— 预览（不写库）。带 task_id 时按任务勾选来源查询并标注 in_scope。
 func (s *Server) syncExternalQuery(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil || !s.externalGuard(w) {
 		return
 	}
 	var body struct {
-		Query   string `json:"query"`
-		Size    int    `json:"size"`
-		Page    int    `json:"page"`
-		TaskID  int64  `json:"task_id"`
-		Refresh bool   `json:"refresh"` // true=强制回源刷新（会重新消耗积分）
+		Query   string   `json:"query"`
+		Size    int      `json:"size"`
+		Page    int      `json:"page"`
+		TaskID  int64    `json:"task_id"`
+		Sources []string `json:"sources"` // 未带 task_id 时可显式指定来源；带 task_id 时以任务配置为准
+		Refresh bool     `json:"refresh"` // true=强制回源刷新（会重新消耗积分）
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
@@ -403,17 +536,23 @@ func (s *Server) syncExternalQuery(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "query 不能为空")
 		return
 	}
-	provider, _, _ := s.m.pg.GetSetting(settingExternalProvider)
-	// 缓存键含 provider + 查询语法，不含 page/size —— 同一 query 的后续分页也复用缓存。
+	// 决定实际查询来源（任务级勾选 ∩ 全局启用）。
+	sources, provider, err := s.resolveQuerySources(body.TaskID, body.Sources)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// 缓存键含来源组合 + 查询语法，不含 page/size —— 同一 query 的后续分页也复用缓存。
 	cacheKey := query
 
 	// ① 先查本地缓存（不消耗外部 API 积分）。命中且未过期 → 直接返回。
 	fromCache := false
 	cacheWriteErr := ""
+	var warnings []string
 	var assets []externalAsset
 	var total int
 	if !body.Refresh {
-		if entry, err := s.m.pg.GetExternalCache(provider, cacheKey); err == nil && entry != nil {
+		if entry, e := s.m.pg.GetExternalCache(provider, cacheKey); e == nil && entry != nil {
 			fresh := s.externalCacheTTL() == 0 || time.Since(entry.RefreshedAt) < s.externalCacheTTL()
 			if fresh {
 				fromCache = true
@@ -439,14 +578,9 @@ func (s *Server) syncExternalQuery(w http.ResponseWriter, r *http.Request) {
 		if page < 1 {
 			page = 1
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
-		var err error
-		assets, total, err = s.externalQuery(ctx, provider, query, size, page)
-		if err != nil {
-			writeErr(w, 502, err.Error())
-			return
-		}
+		assets, total, warnings = s.externalQueryMany(ctx, sources, query, size, page)
 		raws := make([]json.RawMessage, 0, len(assets))
 		for _, a := range assets {
 			if raw, e := json.Marshal(a); e == nil {
@@ -460,7 +594,6 @@ func (s *Server) syncExternalQuery(w http.ResponseWriter, r *http.Request) {
 	// 范围标注：给了 task_id 就按任务授权范围判定；没给则一律不判定（提示需带 task_id）。
 	var scope db.AuthorizedScope
 	hasScope := false
-	var err error
 	if body.TaskID > 0 {
 		scope, err = s.taskAuthorizedScope(body.TaskID)
 		if err != nil {
@@ -491,9 +624,10 @@ func (s *Server) syncExternalQuery(w http.ResponseWriter, r *http.Request) {
 		cacheNote += "；" + cacheWriteErr
 	}
 	writeJSON(w, 200, map[string]any{
-		"provider": provider, "total": total, "rows": rows,
+		"sources": sources, "total": total, "rows": rows,
 		"scope_checked": hasScope, "from_cache": fromCache,
-		"note": cacheNote + "；仅人工确认 + 范围校验通过的资产才会入库/加入任务",
+		"warnings": warnings,
+		"note":     cacheNote + "；仅人工确认 + 范围校验通过的资产才会入库/加入任务",
 	})
 }
 

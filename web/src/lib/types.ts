@@ -39,6 +39,8 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  external_discovery_enabled?: boolean; // 任务级外部资产探测开关(创建时定,默认关闭)
+  external_sources?: string; // 启用的外部来源，逗号分隔 fofa / quake / fofa,quake
 }
 
 export interface TaskCategory {

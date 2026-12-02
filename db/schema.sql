@@ -550,6 +550,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 任务级外部资产探测（FOFA/QUAKE）开关：默认关闭。启用时按 external_sources
+-- 选定的来源查询；结果只入本地缓存、需人工确认 + 范围校验才入库。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS external_discovery_enabled BOOLEAN NOT NULL DEFAULT false;
+-- 启用的外部来源，逗号分隔（fofa / quake / fofa,quake）。空=未选来源。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS external_sources TEXT NOT NULL DEFAULT '';
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.

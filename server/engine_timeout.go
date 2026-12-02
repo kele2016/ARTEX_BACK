@@ -117,6 +117,13 @@ func (e *Engine) stampFirstRun(t *Task) {
 // worker/planner can clamp their wall-clock budget and pick per-run vs task-timeout
 // wrap-up words. final marks the coordinator-driven terminal planner round.
 func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Context {
+	// 外部资产探测回调：仅当任务创建时勾选了 external_discovery_enabled 才注入。
+	// 未勾选的任务 ctx 里没有回调，agent 的 external_search 工具会安全降级为"未启用"。
+	if t != nil && t.ExternalDiscoveryEnabled && e.m != nil {
+		if fn := e.m.ExternalSearchFn(); fn != nil {
+			base = agent.WithExternalSearch(base, fn)
+		}
+	}
 	dl := e.taskDeadline(t)
 	if dl <= 0 && !final {
 		return base // no timeout → unchanged behavior

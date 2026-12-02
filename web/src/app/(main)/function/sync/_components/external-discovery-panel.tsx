@@ -16,13 +16,13 @@ import { api } from "@/lib/api";
 
 type ExtStatus = {
   enabled: boolean;
-  provider: string;
-  fofa_email: string;
-  fofa_set: boolean;
-  quake_set: boolean;
+  fofa: { enabled: boolean; email: string; set: boolean };
+  quake: { enabled: boolean; set: boolean };
+  enabled_sources: string[];
 };
 
 type QueryRow = {
+  source?: string;
   host: string;
   ip: string;
   port: string;
@@ -43,28 +43,43 @@ type CacheEntry = {
   refreshed_at: string;
 };
 
+// 查询语法参考：点击即填入输入框。区分 QUAKE / FOFA 写法差异。
+// 敏感词可能被平台拦截时，拆成多个 body 条件用 and 连接。
+const QUERY_SNIPPETS: Array<{ label: string; query: string; hint?: string }> = [
+  { label: "域名探测", query: 'domain:"*.LENOVO.COM"', hint: "FOFA 用 domain=\"...\"" },
+  { label: "同证书", query: 'cert:"*.lenovo.com"', hint: "FOFA 用 cert=\"...\"" },
+  { label: "证书产品型号", query: 'cert:"U-NAS"', hint: "按证书主题里的产品型号关联" },
+  { label: "favicon 关联", query: 'domain:"*.LENOVO.COM" and favicon:"5ee31a894ca25bbbeb0caa8b55fdcb48"', hint: "FOFA 用 icon_hash=\"...\"" },
+  { label: "响应包字符串", query: 'body:"Admin"', hint: "查询响应体包含指定字符串" },
+  { label: "敏感词拆分", query: 'body:"发" and body:"票"', hint: "整词 body:\"发票\" 可能被封禁时拆开" },
+];
+
 /**
  * 外部资产探测面板（FOFA / QUAKE）。
  *
  * 安全语义（务必保持）：
  *  1. 功能默认关闭 —— 未打开开关时所有查询/导入端点直接 403。
- *  2. 查询结果只进本地缓存（省积分），不进资产库。
- *  3. 缓存里的资产默认不在任何扫描任务里；只有人工逐条勾选 + 范围校验通过，
+ *  2. FOFA / QUAKE 两行独立配置，各自可单独启用或同时启用。
+ *  3. 查询结果只进本地缓存（省积分），不进资产库。
+ *  4. 缓存里的资产默认不在任何扫描任务里；只有人工逐条勾选 + 范围校验通过，
  *     才会导入资产库并（可选）加入任务范围。
  */
 export function ExternalDiscoveryPanel() {
   const [status, setStatus] = React.useState<ExtStatus | null>(null);
-  const [provider, setProvider] = React.useState<"fofa" | "quake">("fofa");
+  const [fofaEnabled, setFofaEnabled] = React.useState(false);
+  const [quakeEnabled, setQuakeEnabled] = React.useState(false);
   const [email, setEmail] = React.useState("");
   const [key, setKey] = React.useState("");
   const [token, setToken] = React.useState("");
   const [query, setQuery] = React.useState("");
+  const [querySources, setQuerySources] = React.useState<string[]>([]);
   const [taskId, setTaskId] = React.useState("");
   const [rows, setRows] = React.useState<QueryRow[]>([]);
   const [selected, setSelected] = React.useState<Set<number>>(new Set());
   const [addToTaskScope, setAddToTaskScope] = React.useState(false);
   const [fromCache, setFromCache] = React.useState(false);
   const [note, setNote] = React.useState("");
+  const [warnings, setWarnings] = React.useState<string[]>([]);
   const [cache, setCache] = React.useState<CacheEntry[]>([]);
   const [busy, setBusy] = React.useState(false);
 
@@ -72,8 +87,11 @@ export function ExternalDiscoveryPanel() {
     try {
       const s = await api.externalStatus();
       setStatus(s);
-      setProvider(s.provider === "quake" ? "quake" : "fofa");
-      setEmail(s.fofa_email ?? "");
+      setFofaEnabled(Boolean(s.fofa?.enabled));
+      setQuakeEnabled(Boolean(s.quake?.enabled));
+      setEmail(s.fofa?.email ?? "");
+      // 来源勾选默认对齐已启用来源；用户可在此临时调整（不带 task_id 时生效）。
+      setQuerySources((prev) => (prev.length ? prev : (s.enabled_sources ?? [])));
     } catch (e) {
       toast.error("读取外部探测配置失败: " + (e as Error).message);
     }
@@ -99,12 +117,17 @@ export function ExternalDiscoveryPanel() {
   const saveConfig = async () => {
     setBusy(true);
     try {
-      const body: Record<string, unknown> = { enabled: true, provider };
-      if (email.trim()) body.email = email.trim();
-      if (key.trim()) body.key = key.trim();
-      if (token.trim()) body.token = token.trim();
-      await api.externalConfig(body as Parameters<typeof api.externalConfig>[0]);
-      toast.success("已保存并开启外部探测（默认关闭，本次为手动开启）");
+      await api.externalConfig({
+        enabled: true,
+        fofa_enabled: fofaEnabled,
+        quake_enabled: quakeEnabled,
+        email: email.trim() || undefined,
+        key: key.trim() || undefined,
+        token: token.trim() || undefined,
+      });
+      toast.success("已保存配置并开启外部探测（默认关闭，本次为手动开启）");
+      setKey("");
+      setToken("");
       await loadStatus();
     } catch (e) {
       toast.error("保存失败: " + (e as Error).message);
@@ -126,6 +149,15 @@ export function ExternalDiscoveryPanel() {
     }
   };
 
+  const toggleSource = (src: string, checked: boolean) => {
+    setQuerySources((prev) => {
+      const set = new Set(prev);
+      if (checked) set.add(src);
+      else set.delete(src);
+      return Array.from(set);
+    });
+  };
+
   const runQuery = async (refresh: boolean) => {
     if (!query.trim()) {
       toast.error("请填写查询语法");
@@ -133,16 +165,21 @@ export function ExternalDiscoveryPanel() {
     }
     setBusy(true);
     try {
-      const r = await api.externalQuery({
+      const body: Parameters<typeof api.externalQuery>[0] = {
         query: query.trim(),
         task_id: taskId ? Number(taskId) : undefined,
         refresh,
-      });
+      };
+      // 带 task_id 时来源由任务配置决定；此处 sources 仅在纯预览时生效。
+      if (!body.task_id) body.sources = querySources;
+      const r = await api.externalQuery(body);
       setRows(r.rows ?? []);
       setFromCache(r.from_cache);
       setNote(r.note ?? "");
+      setWarnings(r.warnings ?? []);
       setSelected(new Set());
-      toast.success(`${r.from_cache ? "命中本地缓存" : "查询完成"}，共 ${r.rows?.length ?? 0} 条`);
+      const src = (r.sources ?? []).join("+") || "-";
+      toast.success(`${r.from_cache ? "命中本地缓存" : "查询完成"} [${src}]，共 ${r.rows?.length ?? 0} 条`);
       await loadCache();
     } catch (e) {
       toast.error("查询失败: " + (e as Error).message);
@@ -211,45 +248,70 @@ export function ExternalDiscoveryPanel() {
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-muted-foreground text-sm">
-            查询结果只进本地缓存（避免重复查询消耗积分），<b>不进资产库</b>；缓存中的资产默认不在任何扫描任务里。
-            只有人工勾选 + 范围校验通过后，才会导入资产库并加入指定任务。功能默认关闭。
+            两个来源可同时启用，也可只启一个。查询结果只进本地缓存（避免重复查询消耗积分），<b>不进资产库</b>；
+            缓存中的资产默认不在任何扫描任务里，只有人工勾选 + 范围校验通过后才会导入。功能默认关闭。
           </p>
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="space-y-1">
-              <Label>数据源</Label>
-              <select
-                className="border-input bg-background h-9 rounded-md border px-3 text-sm"
-                value={provider}
-                onChange={(e) => setProvider(e.target.value as "fofa" | "quake")}
-              >
-                <option value="fofa">FOFA</option>
-                <option value="quake">QUAKE（360）</option>
-              </select>
+
+          {/* FOFA 一行 */}
+          <div className="rounded-md border p-3 space-y-2">
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="ext-fofa-enabled"
+                checked={fofaEnabled}
+                onCheckedChange={(c) => setFofaEnabled(Boolean(c))}
+              />
+              <Label htmlFor="ext-fofa-enabled" className="font-semibold cursor-pointer">启用 FOFA</Label>
+              {status?.fofa?.set && <Badge variant="outline">Key 已配置</Badge>}
             </div>
-            {provider === "fofa" ? (
-              <>
-                <div className="space-y-1">
-                  <Label>FOFA 邮箱</Label>
-                  <Input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="账号邮箱" />
-                </div>
-                <div className="space-y-1">
-                  <Label>FOFA API Key</Label>
-                  <Input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder={status?.fofa_set ? "已配置（留空保留）" : "API Key"} />
-                </div>
-              </>
-            ) : (
+            <div className="flex flex-wrap items-end gap-3 pl-6">
+              <div className="space-y-1">
+                <Label>FOFA 邮箱</Label>
+                <Input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="账号邮箱" />
+              </div>
+              <div className="space-y-1">
+                <Label>FOFA API Key</Label>
+                <Input
+                  type="password"
+                  value={key}
+                  onChange={(e) => setKey(e.target.value)}
+                  placeholder={status?.fofa?.set ? "已配置（留空保留）" : "API Key"}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* QUAKE 一行 */}
+          <div className="rounded-md border p-3 space-y-2">
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="ext-quake-enabled"
+                checked={quakeEnabled}
+                onCheckedChange={(c) => setQuakeEnabled(Boolean(c))}
+              />
+              <Label htmlFor="ext-quake-enabled" className="font-semibold cursor-pointer">启用 QUAKE（360）</Label>
+              {status?.quake?.set && <Badge variant="outline">Token 已配置</Badge>}
+            </div>
+            <div className="flex flex-wrap items-end gap-3 pl-6">
               <div className="space-y-1">
                 <Label>QUAKE Token</Label>
-                <Input type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder={status?.quake_set ? "已配置（留空保留）" : "X-QuakeToken"} />
+                <Input
+                  type="password"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder={status?.quake?.set ? "已配置（留空保留）" : "X-QuakeToken"}
+                />
               </div>
-            )}
-            <Button onClick={() => void saveConfig()} disabled={busy || !status?.enabled}>保存凭据</Button>
+            </div>
           </div>
-          {!status?.enabled && (
-            <p className="text-amber-600 dark:text-amber-400 flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="h-4 w-4" /> 功能当前关闭。请先点「开启功能」再保存凭据与查询。
-            </p>
-          )}
+
+          <div className="flex items-center gap-3">
+            <Button onClick={() => void saveConfig()} disabled={busy || !status?.enabled}>保存配置</Button>
+            {!status?.enabled && (
+              <p className="text-amber-600 dark:text-amber-400 flex items-center gap-2 text-sm">
+                <AlertTriangleIcon className="h-4 w-4" /> 功能当前关闭，请先点「开启功能」。
+              </p>
+            )}
+          </div>
         </CardContent>
       </Card>
 
@@ -261,7 +323,11 @@ export function ExternalDiscoveryPanel() {
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[240px] space-y-1">
               <Label>查询语法（FOFA / QUAKE 原生语法）</Label>
-              <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={'如 domain="example.com" 或 title="Login"'} />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={'如 domain="example.com" 或 body:"Admin"'}
+              />
             </div>
             <div className="space-y-1">
               <Label>目标 task_id（范围校验依据）</Label>
@@ -274,7 +340,51 @@ export function ExternalDiscoveryPanel() {
               <RefreshCwIcon className="h-4 w-4" /> 强制刷新（消耗积分）
             </Button>
           </div>
+
+          {/* 预览来源（未带 task_id 时生效；带 task_id 以任务配置为准） */}
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="text-muted-foreground text-xs">查询来源（预览时生效；带 task_id 时以任务配置为准）</span>
+            <label className="flex items-center gap-1 text-xs cursor-pointer">
+              <Checkbox checked={querySources.includes("fofa")} onCheckedChange={(c) => toggleSource("fofa", Boolean(c))} />
+              FOFA
+            </label>
+            <label className="flex items-center gap-1 text-xs cursor-pointer">
+              <Checkbox checked={querySources.includes("quake")} onCheckedChange={(c) => toggleSource("quake", Boolean(c))} />
+              QUAKE
+            </label>
+          </div>
+
+          {/* 查询语法参考 */}
+          <div className="rounded-md border bg-muted/30 p-3 space-y-2">
+            <p className="text-xs font-semibold">查询语法参考（点击填入）</p>
+            <div className="flex flex-wrap gap-2">
+              {QUERY_SNIPPETS.map((s) => (
+                <button
+                  key={s.label}
+                  type="button"
+                  className="border-input bg-background hover:bg-accent rounded-md border px-2 py-1 text-left text-xs"
+                  title={s.hint}
+                  onClick={() => setQuery(s.query)}
+                >
+                  <span className="font-medium">{s.label}：</span>
+                  <code className="font-mono">{s.query}</code>
+                </button>
+              ))}
+            </div>
+            <p className="text-muted-foreground text-xs">
+              这些查询基于已扫描/探测到的信息做关联发现（域名、证书、favicon、响应包特征）。
+              QUAKE 用 <code className="font-mono">key:"值"</code>，FOFA 用 <code className="font-mono">key="值"</code>；
+              FOFA 的 favicon 字段为 <code className="font-mono">icon_hash</code>。
+              敏感词整串可能被平台拦截时，拆成多个条件用 <code className="font-mono">and</code> 连接。
+            </p>
+          </div>
+
           {note && <p className="text-muted-foreground text-xs">{note}</p>}
+          {warnings.length > 0 && (
+            <div className="text-amber-600 dark:text-amber-400 text-xs space-y-1">
+              {warnings.map((w, i) => <p key={i}>⚠ {w}</p>)}
+            </div>
+          )}
           {fromCache && (
             <p className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 text-xs">
               <DatabaseIcon className="h-3 w-3" /> 本次命中本地缓存，未调用外部 API
@@ -302,6 +412,7 @@ export function ExternalDiscoveryPanel() {
                 <TableHeader>
                   <TableRow>
                     <TableHead className="w-10">选择</TableHead>
+                    <TableHead>来源</TableHead>
                     <TableHead>Host</TableHead>
                     <TableHead>IP</TableHead>
                     <TableHead>端口</TableHead>
@@ -312,7 +423,7 @@ export function ExternalDiscoveryPanel() {
                 </TableHeader>
                 <TableBody>
                   {rows.map((r, i) => (
-                    <TableRow key={`${r.ip}-${r.host}-${i}`}>
+                    <TableRow key={`${r.source}-${r.ip}-${r.host}-${i}`}>
                       <TableCell>
                         <Checkbox
                           checked={selected.has(i)}
@@ -327,6 +438,7 @@ export function ExternalDiscoveryPanel() {
                           }}
                         />
                       </TableCell>
+                      <TableCell>{r.source || "-"}</TableCell>
                       <TableCell className="font-mono text-xs">{r.host || "-"}</TableCell>
                       <TableCell className="font-mono text-xs">{r.ip || "-"}</TableCell>
                       <TableCell>{r.port || "-"}</TableCell>
@@ -357,7 +469,7 @@ export function ExternalDiscoveryPanel() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>数据源</TableHead>
+                  <TableHead>数据源组合</TableHead>
                   <TableHead>查询语法</TableHead>
                   <TableHead>结果数</TableHead>
                   <TableHead>命中次数</TableHead>
